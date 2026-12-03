@@ -19,9 +19,18 @@ class TrackerService : Service() {
         super.onCreate()
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "A06Tracker::WakeLock")
-        wakeLock?.acquire(24 * 60 * 60 * 1000L) // 24 घंटे तक बैकग्राउंड सक्रिय
+        wakeLock?.acquire(24 * 60 * 60 * 1000L)
 
         startForeground(101, createNotification())
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (wakeLock?.isHeld != true) {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "A06Tracker::WakeLock")
+            wakeLock?.acquire(24 * 60 * 60 * 1000L)
+        }
+        return START_STICKY
     }
 
     private fun createNotification(): Notification {
