@@ -2,11 +2,14 @@ package com.rehli.a06tracker
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.ToneGenerator
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -36,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private val handler = Handler(Looper.getMainLooper())
     private var emailSent = false
+    private var activeRingtone: Ringtone? = null
 
     private val gasUrl = "https://script.google.com/macros/s/AKfycbz8brOQBsi2VmibosiadE4-y9xo_yaKoxrnrkI4J58hMVTUO8J9OYxzUyMsWkL2bzGtJg/exec"
 
@@ -45,12 +49,12 @@ class MainActivity : AppCompatActivity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Android 13+ के लिए नोटिफ़िकेशन अनुमति मांगें और बैकग्राउंड सर्विस शुरू करें
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
             }
         }
+
         val serviceIntent = Intent(this, TrackerService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent)
@@ -58,7 +62,6 @@ class MainActivity : AppCompatActivity() {
             startService(serviceIntent)
         }
 
-        // मुख्य लेआउट (ऊपर कंट्रोल बार + नीचे Find Hub)
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -88,8 +91,8 @@ class MainActivity : AppCompatActivity() {
             textSize = 12f
             setOnClickListener {
                 playLoudAlarm()
-                emailSent = false // रीसेट ताकि नया अलर्ट भी जा सके
-                statusText.text = "✅ अलार्म टेस्ट पूरा (रीसेट)"
+                emailSent = false
+                statusText.text = "✅ तेज़ अलार्म टेस्ट + अलर्ट रीसेट"
             }
         }
 
@@ -128,7 +131,6 @@ class MainActivity : AppCompatActivity() {
         startAutoRefreshLoop()
     }
 
-    // हर 30 सेकंड में रिफ्रेश
     private fun startAutoRefreshLoop() {
         handler.postDelayed(object : Runnable {
             override fun run() {
@@ -149,22 +151,62 @@ class MainActivity : AppCompatActivity() {
         }, 30000)
     }
 
-    // हर 4 सेकंड में किसी भी डिवाइस की बैटरी % या Last seen just now की जाँच
     private fun checkDeviceStatus() {
         handler.postDelayed(object : Runnable {
             override fun run() {
-                webView.evaluateJavascript("document.body.innerText") { rawText ->
-                    val text = rawText ?: ""
-                    val hasBattery = Regex("""\b(100|[1-9]?[0-9])\s*%""").containsMatchIn(text)
-                    val isJustNow = Regex("""last seen just now|अभी देखा गया|SIM\s*[12]""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+                val extractScript = """
+                    (function() {
+                        var text = document.body ? document.body.innerText : "";
+                        var html = document.documentElement ? document.documentElement.innerHTML : "";
+                        var href = window.location.href || "";
+                        var coordMatch = (href + " " + html).match(/(-?\d{1,2}\.\d{5,}),\s*(-?\d{1,3}\.\d{5,})/);
+                        var mapLink = coordMatch
+                            ? ("https://www.google.com/maps?q=" + coordMatch[1] + "," + coordMatch[2])
+                            : href;
+                        return JSON.stringify({
+                            text: text,
+                            map: mapLink,
+                            lat: coordMatch ? coordMatch[1] : "",
+                            lng: coordMatch ? coordMatch[2] : ""
+                        });
+                    })();
+                """.trimIndent()
 
-                    if (hasBattery || isJustNow) {
-                        statusText.text = "🚨 डिवाइस ऑनलाइन मिल गया!"
-                        playLoudAlarm()
-                        if (!emailSent) {
-                            emailSent = true
-                            sendGmailAlert(text.take(350))
+                webView.evaluateJavascript(extractScript) { rawJson ->
+                    if (rawJson.isNullOrEmpty() || rawJson == "null") {
+                        handler.postDelayed(this, 4000)
+                        return@evaluateJavascript
+                    }
+
+                    try {
+                        val unescaped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+                            org.json.JSONTokener(rawJson).nextValue().toString()
+                        } else {
+                            rawJson
                         }
+                        val obj = org.json.JSONObject(unescaped)
+                        val text = obj.optString("text", "")
+                        val mapLink = obj.optString("map", "https://www.google.com/android/find/")
+                        val lat = obj.optString("lat", "")
+                        val lng = obj.optString("lng", "")
+
+                        val hasBattery = Regex("""\b(100|[1-9]?[0-9])\s*%""").containsMatchIn(text)
+                        val isJustNow = Regex("""last seen just now|अभी देखा गया|SIM\s*[12]""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+
+                        if (hasBattery || isJustNow) {
+                            statusText.text = "🚨 लोकेशन/ऑनलाइन मिला! अलर्ट भेजा जा रहा है"
+                            playLoudAlarm()
+                            if (!emailSent) {
+                                emailSent = true
+                                val timeNow = SimpleDateFormat("dd-MM-yyyy hh:mm:ss a", Locale.getDefault()).format(Date())
+                                val cleanSnippet = text.replace(Regex("""\s+"""), " ").trim().take(280)
+                                val coordPart = if (lat.isNotEmpty() && lng.isNotEmpty()) "GPS: $lat, $lng | " else ""
+                                val messageSummary = "समय: $timeNow | ${coordPart}विवरण: $cleanSnippet"
+                                sendGmailAlert(messageSummary, mapLink)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
                     }
                 }
                 handler.postDelayed(this, 4000)
@@ -174,20 +216,55 @@ class MainActivity : AppCompatActivity() {
 
     private fun playLoudAlarm() {
         try {
-            val toneGen = ToneGenerator(AudioManager.STREAM_ALARM, 100)
-            toneGen.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 2500)
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val maxAlarmVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxAlarmVol, 0)
+
+            activeRingtone?.stop()
+            var alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            if (alarmUri == null) {
+                alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            }
+
+            val rt = RingtoneManager.getRingtone(applicationContext, alarmUri)
+            if (rt != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    rt.audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    rt.isLooping = false
+                }
+                rt.play()
+                activeRingtone = rt
+
+                handler.postDelayed({
+                    try {
+                        rt.stop()
+                    } catch (_: Exception) {
+                    }
+                }, 8000)
+            }
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
-    private fun sendGmailAlert(details: String) {
+    private fun sendGmailAlert(messageText: String, mapLink: String) {
         thread {
             try {
-                val encoded = URLEncoder.encode(details, "UTF-8")
-                val url = URL("$gasUrl?status=ONLINE_DETECTED&location=$encoded")
+                val encStatus = URLEncoder.encode("ONLINE_DETECTED", "UTF-8")
+                val encLoc = URLEncoder.encode(messageText, "UTF-8")
+                val encMap = URLEncoder.encode(mapLink, "UTF-8")
+                val fullUrl = "$gasUrl?status=$encStatus&location=$encLoc&map=$encMap"
+
+                val url = URL(fullUrl)
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "GET"
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
                 conn.inputStream.bufferedReader().readText()
                 conn.disconnect()
             } catch (e: Exception) {
