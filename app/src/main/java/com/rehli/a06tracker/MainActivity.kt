@@ -214,6 +214,16 @@ class MainActivity : AppCompatActivity() {
         }, 5000)
     }
 
+    override fun onPause() {
+        super.onPause()
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        CookieManager.getInstance().flush()
+    }
+
     private fun playLoudAlarm() {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
